@@ -5,6 +5,7 @@ import glob
 from dataclasses import dataclass
 
 import numpy as np
+import wandb
 import torch
 from torch import nn
 import torch.nn.functional as F
@@ -14,6 +15,13 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 
 
 from soap import SOAP
+from soap_sania import SOAP as SOAPSania
+from shampoo import Shampoo
+from shampoo_sania import Shampoo as ShampooSania
+from shampoo_single import ShampooSingle
+
+# Enable TensorFloat32 for better performance on Ampere+ GPUs
+torch.set_float32_matmul_precision('high')
 
 with open(sys.argv[0]) as f:
     code = f.read()
@@ -236,12 +244,41 @@ class GPT(nn.Module):
 
         return logits, loss
 
-    def configure_optimizers(self, weight_decay, learning_rate, betas):
-        optimizer = CombinedOptimizer([
-            torch.optim.AdamW(self.lm_head.parameters(), lr=0.0018, betas=betas, weight_decay=0),
-            SOAP(self.transformer.h.parameters(), lr=learning_rate, betas=(.95, .95), weight_decay=0, precondition_frequency=10)
-            #OrthogonalNesterov(self.transformer.h.parameters(), lr=10 * learning_rate, momentum=0.95)
-        ])
+    def configure_optimizers(self, weight_decay, learning_rate, betas, optimizer_type='soap', shampoo_side='left'):
+        if optimizer_type == 'soap':
+            optimizer = CombinedOptimizer([
+                torch.optim.AdamW(self.lm_head.parameters(), lr=0.0018, betas=betas, weight_decay=0),
+                SOAP(self.transformer.h.parameters(), lr=learning_rate, betas=(.95, .95), weight_decay=0, precondition_frequency=10)
+            ])
+        elif optimizer_type == 'soap_sania':
+            optimizer = CombinedOptimizer([
+                torch.optim.AdamW(self.lm_head.parameters(), lr=0.0018, betas=betas, weight_decay=0),
+                SOAPSania(self.transformer.h.parameters(), lr=learning_rate, betas=(.95, .95), weight_decay=0, precondition_frequency=10)
+            ])
+        elif optimizer_type == 'shampoo':
+            optimizer = CombinedOptimizer([
+                torch.optim.AdamW(self.lm_head.parameters(), lr=0.0018, betas=betas, weight_decay=0),
+                Shampoo(self.transformer.h.parameters(), lr=learning_rate, weight_decay=0, update_freq=10, power=0.5)
+            ])
+        elif optimizer_type == 'shampoo_single':
+            optimizer = CombinedOptimizer([
+                torch.optim.AdamW(self.lm_head.parameters(), lr=0.0018, betas=betas, weight_decay=0),
+                ShampooSingle(self.transformer.h.parameters(), lr=learning_rate, weight_decay=0, update_freq=10, power=0.5, side=shampoo_side)
+            ])
+        elif optimizer_type == 'shampoo_single_sania':
+            optimizer = CombinedOptimizer([
+                torch.optim.AdamW(self.lm_head.parameters(), lr=0.0018, betas=betas, weight_decay=0),
+                ShampooSingle(self.transformer.h.parameters(), lr=learning_rate, weight_decay=0, update_freq=10, power=1.0, side=shampoo_side)
+            ])
+        elif optimizer_type == 'shampoo_sania':
+            optimizer = CombinedOptimizer([
+                torch.optim.AdamW(self.lm_head.parameters(), lr=0.0018, betas=betas, weight_decay=0),
+                ShampooSania(self.transformer.h.parameters(), lr=learning_rate, weight_decay=0, update_freq=10, power=0.5)
+            ])
+        elif optimizer_type == 'adamw':
+            optimizer = torch.optim.AdamW(self.parameters(), lr=learning_rate, betas=betas, weight_decay=weight_decay)
+        else:
+            raise ValueError(f"Unknown optimizer type: {optimizer_type}")
         return optimizer
 
 # -----------------------------------------------------------------------------
@@ -349,10 +386,14 @@ if __name__ == "__main__":
     parser.add_argument("--warmup_iters", type=int, default=0, help="learning rate warmup iterations")
     parser.add_argument("--warmdown_iters", type=int, default=0, help="learning rate warmdown iterations")
     parser.add_argument("--weight_decay", type=float, default=0.0, help="weight decay")
+    parser.add_argument("--optimizer", type=str, default="soap", choices=["soap", "soap_sania", "shampoo", "shampoo_sania", "shampoo_single", "shampoo_single_sania", "adamw"], help="optimizer to use")
+    parser.add_argument("--shampoo_side", type=str, default="left", choices=["left", "right"], help="side for shampoo_single: left (L^{-p} G) or right (G R^{-p})")
     # evaluation
     parser.add_argument("--val_loss_every", type=int, default=0, help="every how many steps to evaluate val loss?")
     parser.add_argument("--val_max_steps", type=int, default=20, help="how many batches of val to average?")
     parser.add_argument("--save_every", type=int, default=0, help="every how many steps to save the checkpoint")
+    parser.add_argument("--wandb", action="store_true", default=True, help="enable wandb logging")
+    parser.add_argument("--wandb_project", type=str, default="nanogpt", help="wandb project name")
     args = parser.parse_args()
 
     # args error checking and convenience variables
@@ -400,8 +441,11 @@ if __name__ == "__main__":
     ctx = torch.amp.autocast(device_type='cuda', dtype=torch.bfloat16)
 
     # init the optimizer
+    print0(f"Using optimizer: {args.optimizer}")
     optimizer = raw_model.configure_optimizers(weight_decay=args.weight_decay,
-                                               learning_rate=args.learning_rate, betas=(0.9, 0.95))
+                                               learning_rate=args.learning_rate, betas=(0.9, 0.95),
+                                               optimizer_type=args.optimizer,
+                                               shampoo_side=args.shampoo_side)
 
     # learning rate decay scheduler (linear warmup and warmdown)
     def get_lr(it):
@@ -424,6 +468,25 @@ if __name__ == "__main__":
         # create the empty log file
         with open(logfile, "w") as f:
             pass
+        # initialize wandb
+        if args.wandb:
+            run_name = f"{args.optimizer}_{args.model}_lr{args.learning_rate}_bs{B*T*args.accumulation}"
+            if 'shampoo_single' in args.optimizer:
+                run_name += f"_{args.shampoo_side}"
+            wandb.init(
+                project=args.wandb_project, 
+                name=run_name,
+                id=run_id,
+                config={
+                    **args.__dict__,
+                    "total_batch_size": B * T * args.accumulation * ddp_world_size,
+                    "tokens_per_step": B * T * args.accumulation * ddp_world_size,
+                    "model_params": sum(p.numel() for p in model.parameters()),
+                    "pytorch_version": torch.version.__version__,
+                    "cuda_version": torch.version.cuda,
+                    "world_size": ddp_world_size,
+                }
+            )
 
     for step in range(args.num_iterations + 1):
         last_step = (step == args.num_iterations)
@@ -445,6 +508,8 @@ if __name__ == "__main__":
             if master_process and logfile is not None:
                 with open(logfile, "a") as f:
                     f.write("s:%d tel:%f\n" % (step, val_loss))
+                if args.wandb:
+                    wandb.log({"val_loss": val_loss.item()}, step=step)
 
         # save the state of the training process
         if master_process and (last_step or (args.save_every > 0 and step % args.save_every == 0)):
@@ -491,8 +556,14 @@ if __name__ == "__main__":
         if master_process:
             with open(logfile, "a") as f:
                 f.write("s:%d trl:%f\n" % (step, train_loss.item()))
+            if args.wandb:
+                wandb.log({"train_loss": train_loss.item(), "lr_scale": lr_scale, "tokens_per_second": tokens_per_second}, step=step)
 
     print0(f"peak memory consumption: {torch.cuda.max_memory_allocated() // 1024 // 1024} MiB")
+
+    # finish wandb
+    if master_process and args.wandb:
+        wandb.finish()
 
     # -------------------------------------------------------------------------
     # clean up nice
